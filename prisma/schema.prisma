@@ -1,0 +1,738 @@
+// ============================================================================
+// JobHunter — Schema Prisma Complet
+// ============================================================================
+// Vision : SaaS personnel de recherche d'alternance Cybersécurité / Réseaux
+// Stack  : Next.js + Supabase (PostgreSQL) + Prisma + Claude API
+// ============================================================================
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["fullTextSearch"]
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL") // Supabase connection pooling
+}
+
+// ============================================================================
+// 👤 USER & AUTH
+// ============================================================================
+
+model User {
+  id        String   @id @default(uuid()) @db.Uuid
+  email     String   @unique
+  fullName  String   @map("full_name")
+  avatarUrl String?  @map("avatar_url")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  cvVersions     CvVersion[]
+  offers         JobOffer[]
+  applications   Application[]
+  companies      Company[]
+  contacts       Contact[]
+  importJobs     ImportJob[]
+  scraperConfigs ScraperConfig[]
+  scraperRuns    ScraperRun[]
+  auditOsint     AuditOsint[]
+  emailSyncLogs  EmailSyncLog[]
+  notifications  Notification[]
+
+  @@map("users")
+}
+
+// ============================================================================
+// 🏢 COMPANY & OSINT
+// ============================================================================
+
+model Company {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // --- Identité ---
+  name         String
+  domain       String?              // ex: "thalesgroup.com"
+  siret        String?  @unique     // Numéro SIRET (Pappers)
+  siren        String?              // Numéro SIREN
+  industry     String?              // Secteur d'activité
+  description  String?  @db.Text
+  logoUrl      String?  @map("logo_url")
+  websiteUrl   String?  @map("website_url")
+  linkedinUrl  String?  @map("linkedin_url")
+
+  // --- OSINT enrichment ---
+  stackTech    String[]             // ["AWS", "React", "Docker", "Fortinet"]
+  sizeRange    CompanySize?         @map("size_range")
+  revenue      String?              // Chiffre d'affaires (Pappers)
+  foundedYear  Int?                 @map("founded_year")
+  headquarters String?              // Siège social
+  locations    String[]             // Tous les sites / bureaux
+
+  // --- Actus & Réputation (demandé par Gemini) ---
+  recentNews      String?  @db.Text @map("recent_news")      // Résumé IA des actus récentes (levées de fonds, recrutements, projets cyber)
+  newsUpdatedAt   DateTime? @map("news_updated_at")           // Dernière mise à jour des actus
+  glassdoorRating Float?   @map("glassdoor_rating")           // Note Glassdoor (1-5)
+  glassdoorUrl    String?  @map("glassdoor_url")              // URL page Glassdoor
+  socialLinks     Json?    @map("social_links")               // {"twitter": "...", "github": "...", "crunchbase": "..."}
+
+  // --- Notes & Scoring ---
+  notes        String?  @db.Text    // Notes personnelles
+  interestScore Int?    @map("interest_score") // 0-100, score d'intérêt perso
+  tags         String[]             // Tags libres : ["ESN", "Grand Groupe", "Startup"]
+
+  // --- Métadonnées OSINT ---
+  osintEnrichedAt DateTime? @map("osint_enriched_at")
+  osintSources    String[]  @map("osint_sources") // ["pappers", "wappalyzer"]
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  contacts     Contact[]
+  offers       JobOffer[]
+  applications Application[]
+  auditOsint   AuditOsint[]
+
+  @@index([userId])
+  @@index([userId, name])
+  @@map("companies")
+}
+
+enum CompanySize {
+  MICRO      // 1-9
+  SMALL      // 10-49
+  MEDIUM     // 50-249
+  LARGE      // 250-4999
+  ENTERPRISE // 5000+
+
+  @@map("company_size")
+}
+
+// ============================================================================
+// 👥 CONTACTS
+// ============================================================================
+
+model Contact {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  companyId String?  @map("company_id") @db.Uuid
+  company   Company? @relation(fields: [companyId], references: [id], onDelete: SetNull)
+
+  // --- Identité ---
+  firstName   String   @map("first_name")
+  lastName    String   @map("last_name")
+  jobTitle    String?  @map("job_title")   // "Responsable RH", "CTO", "RSSI"
+  department  String?                       // "IT", "RH", "Direction"
+
+  // --- Coordonnées ---
+  email          String?
+  emailVerified  Boolean @default(false) @map("email_verified") // Hunter.io
+  phone          String?
+  linkedinUrl    String? @map("linkedin_url")
+  githubUrl      String? @map("github_url")
+
+  // --- OSINT & Notes ---
+  osintNotes  String?  @db.Text  // Notes issues de l'enrichissement
+  tags        String[]           // ["décideur", "technique", "RH", "contacté"]
+  notes       String?  @db.Text  // Notes personnelles
+
+  // --- Interactions ---
+  lastContactedAt DateTime? @map("last_contacted_at")
+  contactMethod   String?   @map("contact_method") // "email", "linkedin", "phone"
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  applications Application[]
+
+  @@index([userId])
+  @@index([companyId])
+  @@map("contacts")
+}
+
+// ============================================================================
+// 📄 JOB OFFERS
+// ============================================================================
+
+model JobOffer {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  companyId String?  @map("company_id") @db.Uuid
+  company   Company? @relation(fields: [companyId], references: [id], onDelete: SetNull)
+
+  // --- Infos de l'offre ---
+  title         String
+  companyName   String   @map("company_name") // Dénormalisé pour perf
+  description   String   @db.Text
+  location      String
+  remotePolicy  RemotePolicy? @map("remote_policy")
+  url           String
+  contractType  ContractType  @map("contract_type")
+  salaryMin     Int?     @map("salary_min")    // En euros annuel brut
+  salaryMax     Int?     @map("salary_max")
+  startDate     DateTime? @map("start_date")
+  duration      String?                         // "12 mois", "24 mois"
+
+  // --- Source & Déduplication ---
+  source        JobSource
+  sourceId      String?   @map("source_id")    // ID natif sur la plateforme
+  sourceUrl     String?   @map("source_url")   // URL exacte sur la plateforme
+
+  // --- Analyse IA ---
+  matchScore      Float?   @map("match_score")      // 0-100, pertinence vs profil
+  extractedSkills String[] @map("extracted_skills")  // Compétences extraites par IA
+  extractedKeywords String[] @map("extracted_keywords") // Mots-clés importants
+  aiSummary       String?  @db.Text @map("ai_summary") // Résumé IA de l'offre
+  aiAnalyzedAt    DateTime? @map("ai_analyzed_at")
+
+  // --- Statut ---
+  status       OfferStatus @default(NEW)
+  isBookmarked Boolean     @default(false) @map("is_bookmarked")
+
+  // --- Dates ---
+  publishedAt DateTime?  @map("published_at")
+  scrapedAt   DateTime   @default(now()) @map("scraped_at")
+  expiresAt   DateTime?  @map("expires_at")
+  createdAt   DateTime   @default(now()) @map("created_at")
+  updatedAt   DateTime   @updatedAt @map("updated_at")
+
+  // Relations
+  application Application?
+
+  @@unique([source, sourceId])
+  @@index([userId, status])
+  @@index([userId, matchScore])
+  @@index([userId, source])
+  @@index([userId, createdAt])
+  @@index([companyId])
+  @@map("job_offers")
+}
+
+enum JobSource {
+  // --- Généralistes ---
+  LINKEDIN
+  INDEED
+  WELCOME_TO_THE_JUNGLE
+  HELLOWORK
+  FRANCE_TRAVAIL
+  LA_BONNE_ALTERNANCE
+  UN_JEUNE_UNE_SOLUTION
+  JOBTEASER
+  APEC
+  GLASSDOOR
+  MONSTER
+  JOOBLE
+  LETUDIANT
+  STUDYRAMA
+  STAGE_FR
+  CAPCAMPUS
+  MYFUTURE
+  METEOJOB
+  WALT
+  VIADEO
+
+  // --- Spécialisées Tech/Cyber ---
+  CYBERJOBS
+  WELOVEDEVS
+  LESJEUDIS
+  CHOOSEYOURBOSS
+  YOURJAM
+  DOGFINANCE
+  EMPLOI_PUBLIC
+  CCI
+
+  // --- Autres ---
+  MANUAL          // Ajouté à la main
+  CSV_IMPORT      // Importé via fichier
+  CHROME_EXTENSION // Capturé via extension
+
+  @@map("job_source")
+}
+
+enum ContractType {
+  ALTERNANCE
+  APPRENTISSAGE
+  PROFESSIONNALISATION
+  STAGE
+  CDI
+  CDD
+  FREELANCE
+  INTERIM
+  VIE       // Volontariat International en Entreprise
+
+  @@map("contract_type")
+}
+
+enum RemotePolicy {
+  ONSITE
+  HYBRID
+  FULL_REMOTE
+
+  @@map("remote_policy")
+}
+
+enum OfferStatus {
+  NEW
+  REVIEWED
+  BOOKMARKED
+  APPLIED
+  SKIPPED        // Pas intéressé
+  EXPIRED
+
+  @@map("offer_status")
+}
+
+// ============================================================================
+// 📋 APPLICATIONS (KANBAN)
+// ============================================================================
+
+model Application {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  offerId   String   @unique @map("offer_id") @db.Uuid
+  offer     JobOffer @relation(fields: [offerId], references: [id], onDelete: Cascade)
+  companyId String?  @map("company_id") @db.Uuid
+  company   Company? @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  contactId String?  @map("contact_id") @db.Uuid
+  contact   Contact? @relation(fields: [contactId], references: [id], onDelete: SetNull)
+
+  // --- Kanban Status ---
+  status      ApplicationStatus @default(TO_APPLY)
+  kanbanOrder Int               @default(0) @map("kanban_order") // Ordre dans la colonne
+
+  // --- CV & Documents ---
+  cvVersionId String?    @map("cv_version_id") @db.Uuid
+  cvVersion   CvVersion? @relation(fields: [cvVersionId], references: [id], onDelete: SetNull)
+  coverLetter String?    @db.Text @map("cover_letter")
+
+  // --- Dates de suivi ---
+  appliedAt         DateTime?  @map("applied_at")
+  appliedVia        String?    @map("applied_via")       // "site", "email", "linkedin"
+  followUpAt        DateTime?  @map("follow_up_at")      // Prochaine relance prévue
+  lastFollowUpAt    DateTime?  @map("last_follow_up_at") // Dernière relance effectuée
+  followUpCount     Int        @default(0) @map("follow_up_count")
+  interviewAt       DateTime?  @map("interview_at")
+  responseAt        DateTime?  @map("response_at")
+  rejectionReason   String?    @map("rejection_reason")
+
+  // --- Notes ---
+  notes String? @db.Text
+
+  // --- Scoring & feedback ---
+  excitement  Int?    // 1-5, niveau d'intérêt perso
+  salary      String? // Salaire discuté/proposé
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  statusHistory ApplicationStatusHistory[]
+  communications Communication[]
+
+  @@index([userId, status])
+  @@index([userId, followUpAt])
+  @@index([companyId])
+  @@map("applications")
+}
+
+enum ApplicationStatus {
+  TO_APPLY
+  APPLIED
+  FOLLOW_UP
+  INTERVIEW_SCHEDULED
+  INTERVIEW_DONE
+  TECHNICAL_TEST
+  OFFER_RECEIVED
+  ACCEPTED
+  REJECTED
+  NO_RESPONSE
+  WITHDRAWN
+
+  @@map("application_status")
+}
+
+// Historique des changements de statut (pour analytics & auto-kanban)
+model ApplicationStatusHistory {
+  id            String            @id @default(uuid()) @db.Uuid
+  applicationId String            @map("application_id") @db.Uuid
+  application   Application       @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  fromStatus    ApplicationStatus? @map("from_status")
+  toStatus      ApplicationStatus  @map("to_status")
+  trigger       StatusTrigger      @default(MANUAL)
+  metadata      Json?              // Infos supplémentaires (ex: email ID qui a déclenché)
+
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  @@index([applicationId])
+  @@map("application_status_history")
+}
+
+enum StatusTrigger {
+  MANUAL          // Drag & drop / clic
+  EMAIL_SYNC      // Détecté via Gmail/Outlook
+  AUTOMATION      // Règle automatique
+  AI_SUGGESTION   // Suggéré par Claude
+
+  @@map("status_trigger")
+}
+
+// ============================================================================
+// 💬 COMMUNICATIONS (Emails, DMs, Relances)
+// ============================================================================
+
+model Communication {
+  id            String       @id @default(uuid()) @db.Uuid
+  applicationId String       @map("application_id") @db.Uuid
+  application   Application  @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  type          CommType
+  direction     CommDirection
+  subject       String?
+  body          String?      @db.Text
+  recipient     String?               // Email ou profil LinkedIn
+  sentAt        DateTime?    @map("sent_at")
+  receivedAt    DateTime?    @map("received_at")
+
+  // --- IA ---
+  aiGenerated   Boolean      @default(false) @map("ai_generated")
+  aiModel       String?      @map("ai_model")  // "claude-sonnet-4-20250514"
+
+  // --- Sync email ---
+  externalId    String?      @unique @map("external_id") // Gmail/Outlook message ID
+  threadId      String?      @map("thread_id")
+
+  createdAt     DateTime     @default(now()) @map("created_at")
+
+  @@index([applicationId])
+  @@map("communications")
+}
+
+enum CommType {
+  EMAIL
+  LINKEDIN_DM
+  LINKEDIN_INMAIL
+  PHONE_CALL
+  OTHER
+
+  @@map("comm_type")
+}
+
+enum CommDirection {
+  OUTBOUND // Envoyé par moi
+  INBOUND  // Reçu
+
+  @@map("comm_direction")
+}
+
+// ============================================================================
+// 📝 CV VERSIONS
+// ============================================================================
+
+model CvVersion {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @map("user_id") @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // --- Contenu ---
+  label        String                  // "Base", "Adapté - Thales Cyber", "ESN Générique"
+  isBase       Boolean  @default(false) @map("is_base") // CV de référence
+  data         Json                    // JSON structuré complet du CV
+  pdfUrl       String?  @map("pdf_url") // URL Supabase Storage
+
+  // --- Adaptation IA ---
+  adaptedForOfferId String?  @map("adapted_for_offer_id") // Offre cible (non FK pour flexibilité)
+  adaptedForTitle   String?  @map("adapted_for_title")
+  aiChanges         Json?    @map("ai_changes")   // Résumé des modifs IA
+  aiPromptUsed      String?  @db.Text @map("ai_prompt_used")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  applications Application[]
+
+  @@index([userId])
+  @@index([userId, isBase])
+  @@map("cv_versions")
+}
+
+// ============================================================================
+// 🔍 AUDIT OSINT
+// ============================================================================
+
+model AuditOsint {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  companyId String?  @map("company_id") @db.Uuid
+  company   Company? @relation(fields: [companyId], references: [id], onDelete: SetNull)
+
+  // --- Scan info ---
+  provider    OsintProvider
+  action      String                 // "company_lookup", "email_verify", "stack_detect"
+  query       String                 // Ce qui a été cherché
+  status      OsintStatus @default(PENDING)
+
+  // --- Résultats ---
+  responseData Json?    @map("response_data") // Réponse brute de l'API
+  resultSummary String? @db.Text @map("result_summary") // Résumé lisible
+  creditsUsed  Int      @default(0) @map("credits_used") // Crédits API consommés
+
+  // --- Erreurs ---
+  errorMessage String? @map("error_message")
+
+  startedAt   DateTime  @default(now()) @map("started_at")
+  completedAt DateTime? @map("completed_at")
+
+  @@index([userId])
+  @@index([companyId])
+  @@index([provider, status])
+  @@map("audit_osint")
+}
+
+enum OsintProvider {
+  PAPPERS
+  SIRENE
+  WAPPALYZER
+  HUNTER_IO
+  BUILTWITH
+  SHODAN
+  CLAY             // Enrichissement LinkedIn (profils, posts, emails, entreprises)
+  LINKEDIN_SCRAPER
+  CUSTOM
+
+  @@map("osint_provider")
+}
+
+enum OsintStatus {
+  PENDING
+  RUNNING
+  SUCCESS
+  FAILED
+  RATE_LIMITED
+
+  @@map("osint_status")
+}
+
+// ============================================================================
+// 🕷️ SCRAPER CONFIG & RUNS
+// ============================================================================
+
+model ScraperConfig {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @map("user_id") @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // --- Critères ---
+  name          String            // "Alternance Cyber IDF"
+  keywords      String[]          // ["alternance cybersécurité", "apprenti SOC"]
+  locations     String[]          // ["Paris", "Île-de-France"]
+  sources       JobSource[]
+  contractTypes ContractType[]
+  remotePolicy  RemotePolicy?     @map("remote_policy")
+
+  // --- Planification ---
+  isActive      Boolean  @default(true)  @map("is_active")
+  cronSchedule  String   @default("0 8 * * 1-5") @map("cron_schedule") // Lun-Ven 8h
+  lastRunAt     DateTime? @map("last_run_at")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  runs ScraperRun[]
+
+  @@index([userId])
+  @@map("scraper_configs")
+}
+
+model ScraperRun {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  configId  String   @map("config_id") @db.Uuid
+  config    ScraperConfig @relation(fields: [configId], references: [id], onDelete: Cascade)
+
+  // --- Résultats ---
+  status         ScraperRunStatus @default(RUNNING)
+  source         JobSource
+  offersFound    Int    @default(0) @map("offers_found")
+  offersNew      Int    @default(0) @map("offers_new")       // Nouvelles (pas de doublon)
+  offersDuplicate Int   @default(0) @map("offers_duplicate")
+  offersError    Int    @default(0) @map("offers_error")
+
+  // --- Durée & Erreurs ---
+  startedAt   DateTime  @default(now()) @map("started_at")
+  completedAt DateTime? @map("completed_at")
+  durationMs  Int?      @map("duration_ms")
+  errorLog    String?   @db.Text @map("error_log")
+
+  @@index([userId])
+  @@index([configId])
+  @@map("scraper_runs")
+}
+
+enum ScraperRunStatus {
+  RUNNING
+  SUCCESS
+  PARTIAL    // Certaines sources OK, d'autres en erreur
+  FAILED
+
+  @@map("scraper_run_status")
+}
+
+// ============================================================================
+// 📥 IMPORT JOBS (CSV / Excel)
+// ============================================================================
+
+model ImportJob {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @map("user_id") @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // --- Fichier ---
+  fileName    String     @map("file_name")
+  fileUrl     String?    @map("file_url")    // Supabase Storage
+  fileType    ImportFileType @map("file_type")
+  targetTable ImportTarget   @map("target_table") // Où importer
+
+  // --- Résultats ---
+  status       ImportStatus @default(PENDING)
+  totalRows    Int          @default(0) @map("total_rows")
+  importedRows Int          @default(0) @map("imported_rows")
+  skippedRows  Int          @default(0) @map("skipped_rows")
+  errorRows    Int          @default(0) @map("error_rows")
+  errorDetails Json?        @map("error_details") // [{row: 5, error: "..."}]
+
+  // --- Mapping ---
+  columnMapping Json?  @map("column_mapping") // {"Nom": "name", "Email": "email"}
+
+  startedAt   DateTime  @default(now()) @map("started_at")
+  completedAt DateTime? @map("completed_at")
+
+  @@index([userId])
+  @@map("import_jobs")
+}
+
+enum ImportFileType {
+  CSV
+  XLSX
+  XLS
+  TSV
+
+  @@map("import_file_type")
+}
+
+enum ImportTarget {
+  COMPANIES
+  CONTACTS
+  OFFERS
+
+  @@map("import_target")
+}
+
+enum ImportStatus {
+  PENDING
+  PROCESSING
+  SUCCESS
+  PARTIAL
+  FAILED
+
+  @@map("import_status")
+}
+
+// ============================================================================
+// 📧 EMAIL SYNC (Auto-Kanban)
+// ============================================================================
+
+model EmailSyncLog {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @map("user_id") @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // --- Sync info ---
+  provider      EmailProvider
+  syncType      String          @map("sync_type") // "full", "incremental"
+  status        SyncStatus      @default(RUNNING)
+
+  // --- Résultats ---
+  emailsScanned   Int @default(0) @map("emails_scanned")
+  emailsMatched   Int @default(0) @map("emails_matched")   // Matchés à une candidature
+  statusesUpdated Int @default(0) @map("statuses_updated") // Kanban cards déplacées
+
+  // --- Erreurs ---
+  errorMessage String? @map("error_message")
+
+  startedAt   DateTime  @default(now()) @map("started_at")
+  completedAt DateTime? @map("completed_at")
+
+  @@index([userId])
+  @@map("email_sync_logs")
+}
+
+enum EmailProvider {
+  GMAIL
+  OUTLOOK
+
+  @@map("email_provider")
+}
+
+enum SyncStatus {
+  RUNNING
+  SUCCESS
+  FAILED
+
+  @@map("sync_status")
+}
+
+// ============================================================================
+// 🔔 NOTIFICATIONS
+// ============================================================================
+
+model Notification {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @map("user_id") @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // --- Contenu ---
+  type      NotificationType
+  title     String
+  message   String   @db.Text
+  actionUrl String?  @map("action_url") // Lien vers l'offre/candidature concernée
+
+  // --- Références ---
+  offerId       String? @map("offer_id") @db.Uuid
+  applicationId String? @map("application_id") @db.Uuid
+
+  // --- Statut ---
+  isRead    Boolean  @default(false) @map("is_read")
+  readAt    DateTime? @map("read_at")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([userId, isRead])
+  @@index([userId, createdAt])
+  @@map("notifications")
+}
+
+enum NotificationType {
+  NEW_OFFER_HIGH_MATCH   // Nouvelle offre avec score > 80%
+  FOLLOW_UP_DUE          // Relance à faire (J+7, J+14)
+  FOLLOW_UP_OVERDUE      // Relance en retard
+  APPLICATION_RESPONSE   // Réponse détectée via email sync
+  SCRAPER_COMPLETED      // Run de scraping terminé
+  OFFER_EXPIRING         // Offre qui va expirer bientôt
+  INTERVIEW_REMINDER     // Rappel d'entretien
+  OSINT_COMPLETED        // Enrichissement OSINT terminé
+
+  @@map("notification_type")
+}
